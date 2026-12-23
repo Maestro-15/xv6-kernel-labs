@@ -1,0 +1,475 @@
+#include "types.h"
+#include "param.h"
+#include "memlayout.h"
+#include "riscv.h"
+#include "spinlock.h"
+#include "proc.h"
+#include "defs.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "net.h"
+
+// xv6's ethernet and IP addresses
+static uint8 local_mac[ETHADDR_LEN] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+static uint32 local_ip = MAKE_IP_ADDR(10, 0, 2, 15);
+
+// qemu host's ethernet address.
+static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
+
+static struct spinlock netlock;
+
+#define UDP_MAX_QUEUE 16
+#define UDP_MAX_PORTS 64
+
+struct udp_item {
+  uint32 src_ip;
+  uint16 sport;
+  uint16 len;
+  char  *data;
+};
+
+struct udp_portq {
+  int    inuse;
+  uint16 port;
+  int    head, tail, count;
+  struct udp_item q[UDP_MAX_QUEUE];
+};
+
+static struct {
+  struct spinlock lock;
+  struct udp_portq ports[UDP_MAX_PORTS];
+} udp;
+
+
+void
+netinit(void)
+{
+  initlock(&netlock, "netlock");
+
+  // we will set up locks for the UDP queues.
+  initlock(&udp.lock, "udp");
+}
+
+
+//
+// bind(int port)
+// prepare to receive UDP packets address to the port,
+// i.e. allocate any queues &c needed.
+//
+uint64
+sys_bind(void)
+{
+  int port32;
+  argint(0, &port32);
+  uint16 port = (uint16) port32;
+
+  acquire(&udp.lock);
+  for (int i = 0; i < UDP_MAX_PORTS; i++) {
+    if (udp.ports[i].inuse && udp.ports[i].port == port) {
+      release(&udp.lock);
+      return 0;
+    }
+  }
+  for (int i = 0; i < UDP_MAX_PORTS; i++) {
+    if (!udp.ports[i].inuse) {
+      struct udp_portq *pq = &udp.ports[i];
+      pq->inuse = 1;
+      pq->port  = port;
+      pq->head = pq->tail = pq->count = 0;
+      release(&udp.lock);
+      return 0;
+    }
+  }
+  release(&udp.lock);
+  return -1;
+}
+
+
+
+//
+// unbind(int port)
+// release any resources previously created by bind(port);
+// from now on UDP packets addressed to port should be dropped.
+//
+uint64
+sys_unbind(void)
+{
+  int port32;
+  argint(0, &port32);
+  uint16 port = (uint16) port32;
+
+  acquire(&udp.lock);
+  for (int i = 0; i < UDP_MAX_PORTS; i++) {
+    if (udp.ports[i].inuse && udp.ports[i].port == port) {
+      struct udp_portq *pq = &udp.ports[i];
+      for (int k = 0, idx = pq->head; k < pq->count; k++, idx = (idx + 1) % UDP_MAX_QUEUE) {
+        if (pq->q[idx].data) kfree(pq->q[idx].data);
+        pq->q[idx].data = 0;
+        pq->q[idx].len  = 0;
+      }
+      pq->inuse = 0;
+      pq->port = 0;
+      pq->head = pq->tail = pq->count = 0;
+      release(&udp.lock);
+      return 0;
+    }
+  }
+  release(&udp.lock);
+  return -1;
+}
+
+
+
+//
+// recv(int dport, int *src, short *sport, char *buf, int maxlen)
+// if there's a received UDP packet already queued that was
+// addressed to dport, then return it.
+// otherwise wait for such a packet.
+//
+// sets *src to the IP source address.
+// sets *sport to the UDP source port.
+// copies up to maxlen bytes of UDP payload to buf.
+// returns the number of bytes copied,
+// and -1 if there was an error.
+//
+// dport, *src, and *sport are host byte order.
+// bind(dport) must previously have been called.
+//
+uint64
+sys_recv(void)
+{
+  int dport32;
+  int maxlen;
+  uint64 u_src;
+  uint64 u_sport;
+  uint64 u_buf;
+
+  argint(0, &dport32);
+  argaddr(1, &u_src);
+  argaddr(2, &u_sport);
+  argaddr(3, &u_buf);
+  argint(4, &maxlen);
+
+  if (maxlen < 0){
+    return -1;
+  }
+
+  uint16 dport = (uint16)dport32;
+
+  acquire(&udp.lock);
+
+  // find the queue that matches this port.
+  struct udp_portq *pq = 0;
+  for (int i = 0; i < UDP_MAX_PORTS; i++) {
+    if (udp.ports[i].inuse && udp.ports[i].port == dport) {
+      pq = &udp.ports[i];
+      break;
+    }
+  }
+  // if no process has bound this port.
+  if (!pq) {
+    release(&udp.lock);
+    return -1;
+  }
+
+  // if no packet has arrived yet then go to sleep until one does.
+  while (pq->count == 0){
+   sleep(pq, &udp.lock);
+  }
+
+  // now we fpr sure have at least one packet waiting
+  int idx = pq->head;
+  struct udp_item it = pq->q[idx];
+  pq->q[idx].data = 0;
+  pq->q[idx].len  = 0;
+  pq->head = (pq->head + 1) % UDP_MAX_QUEUE;
+  pq->count--;
+  release(&udp.lock);
+
+  int ncopy = it.len;
+  if (ncopy > maxlen) ncopy = maxlen;
+
+  // copy payload bytes from kernel buffer to user buffer
+  if (ncopy > 0 && copyout(myproc()->pagetable, u_buf, it.data, ncopy) < 0) {
+    kfree(it.data);
+    return -1;
+  }
+
+  // copy sender’s info back to user
+  if (copyout(myproc()->pagetable, u_src,  (char*)&it.src_ip, sizeof(uint32)) < 0) {
+    kfree(it.data);
+    return -1;
+  }
+  if (copyout(myproc()->pagetable, u_sport, (char*)&it.sport,  sizeof(uint16)) < 0) {
+    kfree(it.data);
+    return -1;
+  }
+
+  kfree(it.data);
+
+  // tell user how many bytes were copied
+  return ncopy;
+}
+
+
+// This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
+// of the University of California.
+static unsigned short
+in_cksum(const unsigned char *addr, int len)
+{
+  int nleft = len;
+  const unsigned short *w = (const unsigned short *)addr;
+  unsigned int sum = 0;
+  unsigned short answer = 0;
+
+  /*
+   * Our algorithm is simple, using a 32 bit accumulator (sum), we add
+   * sequential 16 bit words to it, and at the end, fold back all the
+   * carry bits from the top 16 bits into the lower 16 bits.
+   */
+  while (nleft > 1)  {
+    sum += *w++;
+    nleft -= 2;
+  }
+
+  /* mop up an odd byte, if necessary */
+  if (nleft == 1) {
+    *(unsigned char *)(&answer) = *(const unsigned char *)w;
+    sum += answer;
+  }
+
+  /* add back carry outs from top 16 bits to low 16 bits */
+  sum = (sum & 0xffff) + (sum >> 16);
+  sum += (sum >> 16);
+  /* guaranteed now that the lower 16 bits of sum are correct */
+
+  answer = ~sum; /* truncate to 16 bits */
+  return answer;
+}
+
+//
+// send(int sport, int dst, int dport, char *buf, int len)
+//
+uint64
+sys_send(void)
+{
+  struct proc *p = myproc();
+  int sport;
+  int dst;
+  int dport;
+  uint64 bufaddr;
+  int len;
+
+  argint(0, &sport);
+  argint(1, &dst);
+  argint(2, &dport);
+  argaddr(3, &bufaddr);
+  argint(4, &len);
+
+  int total = len + sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp);
+  if(total > PGSIZE)
+    return -1;
+
+  char *buf = kalloc();
+  if(buf == 0){
+    printf("sys_send: kalloc failed\n");
+    return -1;
+  }
+  memset(buf, 0, PGSIZE);
+
+  struct eth *eth = (struct eth *) buf;
+  memmove(eth->dhost, host_mac, ETHADDR_LEN);
+  memmove(eth->shost, local_mac, ETHADDR_LEN);
+  eth->type = htons(ETHTYPE_IP);
+
+  struct ip *ip = (struct ip *)(eth + 1);
+  ip->ip_vhl = 0x45; // version 4, header length 4*5
+  ip->ip_tos = 0;
+  ip->ip_len = htons(sizeof(struct ip) + sizeof(struct udp) + len);
+  ip->ip_id = 0;
+  ip->ip_off = 0;
+  ip->ip_ttl = 100;
+  ip->ip_p = IPPROTO_UDP;
+  ip->ip_src = htonl(local_ip);
+  ip->ip_dst = htonl(dst);
+  ip->ip_sum = in_cksum((unsigned char *)ip, sizeof(*ip));
+
+  struct udp *udp = (struct udp *)(ip + 1);
+  udp->sport = htons(sport);
+  udp->dport = htons(dport);
+  udp->ulen = htons(len + sizeof(struct udp));
+
+  char *payload = (char *)(udp + 1);
+  if(copyin(p->pagetable, payload, bufaddr, len) < 0){
+    kfree(buf);
+    printf("send: copyin failed\n");
+    return -1;
+  }
+
+  e1000_transmit(buf, total);
+
+  return 0;
+}
+
+void
+ip_rx(char *buf, int len)
+{
+  // don't delete this printf; make grade depends on it.
+  static int seen_ip = 0;
+  if(seen_ip == 0)
+    printf("ip_rx: received an IP packet\n");
+  seen_ip = 1;
+
+  // quick safety check to see if this packet is even big enough to hold ethernet IP and UDP headers
+  if (len < (int)(sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp))) {
+    kfree(buf);
+    return;
+  }
+
+  struct eth *eth = (struct eth *)buf;
+  struct ip  *iph = (struct ip  *)(eth + 1);
+
+  // checking if the packet is a udp packet or not.
+  // if its not then we dont care about it.
+  if (iph->ip_p != IPPROTO_UDP) {
+    kfree(buf);
+    return;
+  }
+
+  // UDP header right after IP header.
+  struct udp *udph = (struct udp *)(iph + 1);
+
+  // as mentioned that we will need to convert to little endian
+  uint16 ulen  = ntohs(udph->ulen);
+
+  if (ulen < sizeof(struct udp)) {
+    kfree(buf);
+    return;
+  }
+
+  char *payload = (char *)(udph + 1);
+  int   payload_len = (int)ulen - (int)sizeof(struct udp);
+
+  int hdr_bytes = sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp);
+  if (hdr_bytes + payload_len > len || payload_len < 0) {
+    kfree(buf);
+    return;
+  }
+
+  // converting ordder here.
+  uint16 dport = ntohs(udph->dport);
+  uint16 sport = ntohs(udph->sport);
+  uint32 src_ip = ntohl(iph->ip_src);
+
+
+  // finding the queue for the destination port.
+  acquire(&udp.lock);
+  struct udp_portq *pq = 0;
+  for (int i = 0; i < UDP_MAX_PORTS; i++) {
+    if (udp.ports[i].inuse && udp.ports[i].port == dport) {
+      pq = &udp.ports[i];
+      break;
+    }
+  }
+
+  // if no listner right now or if the queue is full we need to drop the packet.
+  if (!pq || pq->count == UDP_MAX_QUEUE) {
+    release(&udp.lock);
+    kfree(buf);
+    return;
+  }
+
+  // moving the packets into kernal memroty
+  if (payload_len > PGSIZE) payload_len = PGSIZE;
+  char *kdata = kalloc();
+  if (!kdata) {
+    release(&udp.lock);
+    kfree(buf);
+    return;
+  }
+
+  if (payload_len > 0){
+    memmove(kdata, payload, payload_len);
+  }
+
+  // Enqueue to this port.
+  int t = pq->tail;
+  pq->q[t].src_ip = src_ip;
+  pq->q[t].sport = sport;
+  pq->q[t].len = (uint16)payload_len;
+  pq->q[t].data = kdata;
+  pq->tail = (t + 1) % UDP_MAX_QUEUE;
+  pq->count++;
+
+  // waking up the sleeping  recv on this port.
+  wakeup(pq);
+
+  release(&udp.lock);
+  kfree(buf);
+}
+
+
+//
+// send an ARP reply packet to tell qemu to map
+// xv6's ip address to its ethernet address.
+// this is the bare minimum needed to persuade
+// qemu to send IP packets to xv6; the real ARP
+// protocol is more complex.
+//
+void
+arp_rx(char *inbuf)
+{
+  static int seen_arp = 0;
+
+  if(seen_arp){
+    kfree(inbuf);
+    return;
+  }
+  printf("arp_rx: received an ARP packet\n");
+  seen_arp = 1;
+
+  struct eth *ineth = (struct eth *) inbuf;
+  struct arp *inarp = (struct arp *) (ineth + 1);
+
+  char *buf = kalloc();
+  if(buf == 0)
+    panic("send_arp_reply");
+
+  struct eth *eth = (struct eth *) buf;
+  memmove(eth->dhost, ineth->shost, ETHADDR_LEN); // ethernet destination = query source
+  memmove(eth->shost, local_mac, ETHADDR_LEN); // ethernet source = xv6's ethernet address
+  eth->type = htons(ETHTYPE_ARP);
+
+  struct arp *arp = (struct arp *)(eth + 1);
+  arp->hrd = htons(ARP_HRD_ETHER);
+  arp->pro = htons(ETHTYPE_IP);
+  arp->hln = ETHADDR_LEN;
+  arp->pln = sizeof(uint32);
+  arp->op = htons(ARP_OP_REPLY);
+
+  memmove(arp->sha, local_mac, ETHADDR_LEN);
+  arp->sip = htonl(local_ip);
+  memmove(arp->tha, ineth->shost, ETHADDR_LEN);
+  arp->tip = inarp->sip;
+
+  e1000_transmit(buf, sizeof(*eth) + sizeof(*arp));
+
+  kfree(inbuf);
+}
+
+void
+net_rx(char *buf, int len)
+{
+  struct eth *eth = (struct eth *) buf;
+
+  if(len >= sizeof(struct eth) + sizeof(struct arp) &&
+     ntohs(eth->type) == ETHTYPE_ARP){
+    arp_rx(buf);
+  } else if(len >= sizeof(struct eth) + sizeof(struct ip) &&
+     ntohs(eth->type) == ETHTYPE_IP){
+    ip_rx(buf, len);
+  } else {
+    kfree(buf);
+  }
+}

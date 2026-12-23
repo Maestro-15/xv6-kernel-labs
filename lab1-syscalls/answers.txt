@@ -1,0 +1,26 @@
+Question 1: Looking at the backtrace output, which function called 'syscall'?
+answer
+usertrap() called syscall
+
+Question 2: What is the value of 'p->trapframe->a7' and what does that value
+represent? (Hint: look at `user/initcode.S`, the first user program xv6 starts.)
+answer
+p->trapframe->a7 has the value 0x7 (decimal 7). On RISC-V, the register a7 is used to store the system call number. The value 7 corresponds to the exec system call, which is exactly what the very first user program (initcode.S) makes when it starts running
+
+Question 3: What was the previous mode that the CPU was in?
+Previous CPU mode was user mode.
+
+Question 4: Write down the assembly instruction the kernel is panicking at.
+Which register corresponds to the variable 'num'?
+answer
+Faulting instruction at sepc = 0x80001c50, instruction lw s2, 0(zero) this tells us to load 32-bit word from address 0x0 into reg a3.
+Register holding num= a3
+
+Question 5: Why does the kernel crash?
+The kernel crashes due to a null pointer dereference: num = *(int*)0; tries to read from virtual address 0x0, which isn’t mapped in the kernel’s address space. scause = 0xD confirms a Load Page Fault.
+
+
+Question 6: What is the name of the process that was running when the kernel
+panicked? What is its process ID?**
+Process name: initcode, PID: 1.
+specifically(initcode\000\000\000\000\000\000\000)
